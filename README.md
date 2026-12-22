@@ -59,13 +59,15 @@ cmake --build build -j"$(nproc)"
 Everything after step 2 needs no root:
 
 ```console
-$ alinux install app.apk     # install from a file
+$ alinux install app.apk     # install from a file (or .apks/.xapk bundle)
+$ alinux install base.apk split.apk  # install split APKs
 $ alinux launch com.foo      # open an installed app
 $ alinux list                # what is installed
+$ alinux shortcut sync       # create/refresh .desktop menu launchers
 $ alinux ui                  # the Android home screen
 $ alinux stop com.foo        # force-stop
-$ alinux uninstall com.foo   # remove
-$ alinux info app.apk        # inspect an APK without installing
+$ alinux uninstall com.foo   # remove (and delete its .desktop shortcut)
+$ alinux info app.apk        # inspect an APK or bundle without installing
 $ alinux doctor              # diagnose the host
 ```
 
@@ -105,12 +107,16 @@ Implemented details:
   `alinux launch` does not need `--activity`.
 * APK Signing Block parsing for scheme v2 (`0x7109871a`) and v3 (`0xf05368c0`),
   plus v1 `META-INF/*.SF|.RSA`.
+* `resources.arsc` binary resource table decoding to resolve `@string/...` app
+  labels (preferring default/English locale) and `@mipmap/...` / `@drawable/...`
+  icons (preferring highest-density raster icons over XML adaptive icons).
+* Split-APK and bundle (`.apks`, `.xapk`) unpacking and `install-multiple`
+  support.
+* Freedesktop `.desktop` launcher and icon generation in
+  `$XDG_DATA_HOME/applications/` and `$XDG_DATA_HOME/icons/alinux/` (skip with
+  `--no-desktop`, manage with `alinux shortcut sync|add|remove`).
 * Cheap content fingerprint (size + FNV-1a over head/tail) stored in the
   registry to detect a replaced APK.
-
-Known limitation: `@string/app_name` labels and icon resource ids are not
-resolved, because that requires decoding `resources.arsc`. Literal labels work;
-otherwise the last package segment is used.
 
 ## Requirements
 
@@ -161,7 +167,9 @@ The Android SDK is discovered through `ANDROID_SDK_ROOT`, `ANDROID_HOME`,
 ```
 include/alinux/       public headers (package, backends, registry, container, …)
 src/axml.h/.cpp       Android binary XML reader
-src/apk.cpp           ZIP + APK parsing, extraction, signatures
+src/arsc.h/.cpp       Android compiled resources.arsc reader
+src/apk.cpp           ZIP + APK + bundle (.apks/.xapk) parsing, extraction, signatures
+src/desktop.cpp       freedesktop .desktop entry & icon integration
 src/proc.h/.cpp       child process execution (argv, no shell, with timeouts)
 src/backends.cpp      Waydroid / emulator / Anbox / native runtimes
 src/registry.cpp      installed-app index (~/.local/share/alinux/packages.tsv)
@@ -203,11 +211,8 @@ shipping any APK in the repository.
 
 ## Roadmap
 
-1. `resources.arsc` decoding, so labels and icons resolve exactly.
-2. Split-APK and APK-bundle (`.apks`, `.xapk`) installs.
-3. Desktop entries per installed app (one launcher per package).
-4. ARM64 native-library translation for x86 hosts.
-5. Continue the native runtime research: Zygote over the binder transport.
+1. ARM64 native-library translation for x86 hosts.
+2. Continue the native runtime research: Zygote over the binder transport.
 
 ## License
 

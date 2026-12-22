@@ -1,11 +1,14 @@
 #include "alinux/package.h"
 
+#include "arsc.h"
 #include "axml.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -480,10 +483,24 @@ bool ParseManifestBytes(const std::vector<uint8_t>& xml, ApkInfo& out,
   }
 
   if (const axml::Node* application = manifest->Child("application")) {
-    const std::string label = application->Str("label");
-    // A "@string/app_name" style reference cannot be resolved without
-    // resources.arsc, so only literal labels are used here.
-    if (!label.empty() && label[0] != '@') out.label = label;
+    if (const axml::Attr* label_attr = application->Find("label")) {
+      if (label_attr->type == axml::kTypeReference && label_attr->data != 0) {
+        out.label_res_id = label_attr->data;
+      } else if (!label_attr->raw.empty() && label_attr->raw[0] != '@') {
+        out.label = label_attr->raw;
+      } else if (!label_attr->raw.empty() && label_attr->raw.rfind("@0x", 0) == 0) {
+        out.label_res_id = static_cast<uint32_t>(
+            std::strtoul(label_attr->raw.c_str() + 1, nullptr, 16));
+      }
+    }
+    if (const axml::Attr* icon_attr = application->Find("icon")) {
+      if (icon_attr->type == axml::kTypeReference && icon_attr->data != 0) {
+        out.icon_res_id = icon_attr->data;
+      } else if (!icon_attr->raw.empty() && icon_attr->raw.rfind("@0x", 0) == 0) {
+        out.icon_res_id = static_cast<uint32_t>(
+            std::strtoul(icon_attr->raw.c_str() + 1, nullptr, 16));
+      }
+    }
     CollectComponents(*application, &out);
   }
   if (out.label.empty()) out.label = DerivedLabel(out.package_name);
@@ -536,7 +553,37 @@ ApkInfo ParseApk(const std::string& apk_path) {
     abis.insert(rest.substr(0, slash));
   }
   info.abis.assign(abis.begin(), abis.end());
-  PickIconEntry(archive.entries(), &info);
+
+  // Resolve @string/... labels and @mipmap/... icons from resources.arsc when
+  // the manifest uses resource ID references.
+  if (info.label_res_id != 0 || info.icon_res_id != 0) {
+    if (const Entry* arsc_entry = archive.Find("resources.arsc")) {
+      std::vector<uint8_t> arsc_bytes;
+      std::string arsc_error;
+      if (archive.Read(*arsc_entry, &arsc_bytes, &arsc_error)) {
+        arsc::ResourceTable table;
+        if (arsc::Parse(arsc_bytes, table, &arsc_error)) {
+          if (info.label_res_id != 0) {
+            std::string resolved_label;
+            if (table.ResolveString(info.label_res_id, &resolved_label) &&
+                !resolved_label.empty()) {
+              info.label = resolved_label;
+            }
+          }
+          if (info.icon_res_id != 0) {
+            std::string resolved_icon;
+            if (table.ResolveIconPath(info.icon_res_id, &resolved_icon) &&
+                archive.Find(resolved_icon) != nullptr) {
+              info.icon_entry = resolved_icon;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (info.icon_entry.empty()) {
+    PickIconEntry(archive.entries(), &info);
+  }
 
   for (const auto& entry : archive.entries()) {
     if (entry.name.rfind("META-INF/", 0) != 0) continue;
@@ -745,11 +792,160 @@ std::string DescribeApk(const ApkInfo& info) {
   field("receivers", std::to_string(info.receivers.size()));
   field("providers", std::to_string(info.providers.size()));
 
+  if (info.icon_entry.empty() == false) {
+    field("icon", info.icon_entry);
+  }
   if (!info.warnings.empty()) {
     out << "Warnings\n";
     for (const auto& warning : info.warnings) out << "  " << warning << "\n";
   }
   return out.str();
+}
+
+namespace {
+
+std::string ToLower(std::string text) {
+  for (char& c : text) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return text;
+}
+
+bool EndsWithInsensitive(const std::string& s, const char* suffix) {
+  const std::string lower = ToLower(s);
+  const std::string suf = ToLower(suffix);
+  return lower.size() >= suf.size() &&
+         lower.compare(lower.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+// Extract a simple JSON string field value ("key": "value").
+std::string JsonStringField(const std::string& json, const char* key) {
+  const std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return std::string();
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return std::string();
+  pos = json.find('"', pos + 1);
+  if (pos == std::string::npos) return std::string();
+  ++pos;
+  std::string out;
+  while (pos < json.size() && json[pos] != '"') {
+    if (json[pos] == '\\' && pos + 1 < json.size()) ++pos;
+    out.push_back(json[pos++]);
+  }
+  return out;
+}
+
+void RemoveRecursive(const std::string& path) {
+  struct stat st;
+  if (lstat(path.c_str(), &st) != 0) return;
+  if (!S_ISDIR(st.st_mode)) {
+    ::unlink(path.c_str());
+    return;
+  }
+  DIR* dir = opendir(path.c_str());
+  if (dir) {
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+      if (std::strcmp(ent->d_name, ".") == 0 ||
+          std::strcmp(ent->d_name, "..") == 0) {
+        continue;
+      }
+      RemoveRecursive(path + "/" + ent->d_name);
+    }
+    closedir(dir);
+  }
+  ::rmdir(path.c_str());
+}
+
+}  // namespace
+
+bool IsBundleFile(const std::string& path) {
+  return EndsWithInsensitive(path, ".apks") || EndsWithInsensitive(path, ".xapk");
+}
+
+bool UnpackBundle(const std::string& bundle_path, BundleInfo& out,
+                  std::string& error) {
+  out = BundleInfo();
+  Archive archive;
+  if (!archive.Open(bundle_path, &error)) return false;
+
+  char tmpl[] = "/tmp/alinux-bundle-XXXXXX";
+  char* created = mkdtemp(tmpl);
+  if (!created) {
+    error = "cannot create temporary directory for bundle";
+    return false;
+  }
+  out.temp_dir = created;
+
+  std::string manifest_json;
+  for (const auto& entry : archive.entries()) {
+    if (!IsSafeEntryName(entry.name)) continue;
+    const bool is_apk = EndsWithInsensitive(entry.name, ".apk");
+    const bool is_json = entry.name == "manifest.json";
+    if (!is_apk && !is_json) continue;
+
+    std::vector<uint8_t> data;
+    std::string read_err;
+    if (!archive.Read(entry, &data, &read_err)) continue;
+
+    if (is_json) {
+      manifest_json.assign(reinterpret_cast<const char*>(data.data()),
+                           data.size());
+      continue;
+    }
+
+    const std::string target = out.temp_dir + "/" + entry.name;
+    const size_t slash = target.find_last_of('/');
+    if (slash != std::string::npos) MakeDirs(target.substr(0, slash));
+    std::ofstream file(target, std::ios::binary | std::ios::trunc);
+    if (!file) continue;
+    file.write(reinterpret_cast<const char*>(data.data()),
+               static_cast<std::streamsize>(data.size()));
+    if (file.good()) {
+      out.apk_paths.push_back(target);
+    }
+  }
+
+  if (out.apk_paths.empty()) {
+    CleanupBundle(out);
+    out = BundleInfo();
+    error = "bundle contains no .apk files";
+    return false;
+  }
+
+  if (!manifest_json.empty()) {
+    out.package_name = JsonStringField(manifest_json, "package_name");
+  }
+
+  // Pick the base APK: prefer base.apk, universal.apk, or the first APK that
+  // contains a launchable activity in AndroidManifest.xml.
+  auto score_apk = [](const std::string& p) {
+    const size_t slash = p.find_last_of('/');
+    const std::string base =
+        ToLower(slash == std::string::npos ? p : p.substr(slash + 1));
+    if (base == "base.apk" || base == "base-master.apk") return 100;
+    if (base == "universal.apk") return 90;
+    if (base.find("split_config") != std::string::npos) return 10;
+    if (base.find("config.") == 0) return 10;
+    return 50;
+  };
+  std::sort(out.apk_paths.begin(), out.apk_paths.end(),
+            [&score_apk](const std::string& a, const std::string& b) {
+              const int sa = score_apk(a);
+              const int sb = score_apk(b);
+              if (sa != sb) return sa > sb;
+              return a < b;
+            });
+
+  out.base_apk = out.apk_paths.front();
+  return true;
+}
+
+void CleanupBundle(const BundleInfo& bundle) {
+  if (!bundle.temp_dir.empty()) {
+    RemoveRecursive(bundle.temp_dir);
+  }
 }
 
 }  // namespace package

@@ -59,6 +59,8 @@ Outcome EnsureSession(Kind kind);
 
 Outcome Install(Kind kind, const std::string& apk_path,
                 const package::ApkInfo& info);
+Outcome InstallMultiple(Kind kind, const std::vector<std::string>& apk_paths,
+                        const package::ApkInfo& info);
 Outcome Launch(Kind kind, const std::string& package_name,
                const std::string& activity);
 Outcome Stop(Kind kind, const std::string& package_name);

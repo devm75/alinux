@@ -27,9 +27,11 @@ set(ALINUX_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_library(alinux_core STATIC
   ${ALINUX_SRC_DIR}/core_stub.cpp
   ${ALINUX_SRC_DIR}/axml.cpp
+  ${ALINUX_SRC_DIR}/arsc.cpp
   ${ALINUX_SRC_DIR}/apk.cpp
   ${ALINUX_SRC_DIR}/proc.cpp
   ${ALINUX_SRC_DIR}/registry.cpp
+  ${ALINUX_SRC_DIR}/desktop.cpp
   ${ALINUX_SRC_DIR}/backends.cpp
   ${ALINUX_SRC_DIR}/container.cpp
   ${ALINUX_SRC_DIR}/binder.cpp

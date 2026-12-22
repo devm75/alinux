@@ -1,6 +1,7 @@
 #include "alinux/ashmem/ashmem.h"
 #include "alinux/backends.h"
 #include "alinux/core.h"
+#include "alinux/desktop.h"
 #include "alinux/package.h"
 #include "alinux/registry.h"
 
@@ -27,13 +28,14 @@ const char* kUsage =
     "Usage: alinux <command> [arguments]\n"
     "\n"
     "Apps\n"
-    "  run <apk> [--activity A]   install and start an APK in one step\n"
-    "  install <apk>              install an APK\n"
+    "  run <apk|bundle> [--activity A]   install and start an APK or bundle\n"
+    "  install <apk|bundle...>    install an APK, split APKs, .apks or .xapk\n"
     "  launch <pkg> [--activity A] start an installed app\n"
     "  stop <pkg>                 force-stop a running app\n"
     "  uninstall <pkg>            remove an installed app\n"
     "  list                       list installed apps\n"
-    "  info <apk>                 show details of an APK without installing\n"
+    "  info <apk|bundle>          show details without installing\n"
+    "  shortcut sync|add|remove   manage Linux desktop launcher entries\n"
     "  ui                         open the Android home screen\n"
     "\n"
     "Runtime\n"
@@ -45,6 +47,7 @@ const char* kUsage =
     "Options\n"
     "  --backend <name>           force a backend: waydroid|emulator|anbox\n"
     "  --activity <class>         explicit activity to start\n"
+    "  --no-desktop               skip creating a .desktop menu shortcut\n"
     "  --version                  print the version\n"
     "  --help                     show this help\n";
 
@@ -146,6 +149,7 @@ std::string BackendName(Kind kind) { return alinux::backends::Id(kind); }
 struct InstallOptions {
   std::string backend;
   std::string activity;
+  bool create_desktop = true;
 };
 
 struct LaunchOptions {
@@ -158,8 +162,27 @@ int CmdInfo(const std::string& apk_path) {
     std::cerr << "error: cannot read " << apk_path << "\n";
     return 1;
   }
-  const alinux::package::ApkInfo info =
-      alinux::package::ParseApk(AbsolutePath(apk_path));
+  const std::string absolute = AbsolutePath(apk_path);
+  if (alinux::package::IsBundleFile(absolute)) {
+    alinux::package::BundleInfo bundle;
+    std::string error;
+    if (!alinux::package::UnpackBundle(absolute, bundle, error)) {
+      std::cerr << "error: " << apk_path << ": " << error << "\n";
+      return 1;
+    }
+    const alinux::package::ApkInfo info =
+        alinux::package::ParseApk(bundle.base_apk);
+    const size_t split_count = bundle.apk_paths.size();
+    alinux::package::CleanupBundle(bundle);
+    if (info.package_name.empty()) {
+      std::cerr << "error: bundle base APK has no readable AndroidManifest.xml\n";
+      return 1;
+    }
+    std::cout << alinux::package::DescribeApk(info);
+    std::cout << "Bundle\n  split APKs        " << split_count << "\n";
+    return 0;
+  }
+  const alinux::package::ApkInfo info = alinux::package::ParseApk(absolute);
   if (info.package_name.empty()) {
     std::cerr << "error: " << apk_path
               << " is not an APK (no readable AndroidManifest.xml)\n";
@@ -169,25 +192,59 @@ int CmdInfo(const std::string& apk_path) {
   return 0;
 }
 
-// Installs one APK. Returns the process exit code and fills |out|.
-int InstallOne(const std::string& apk_path, const InstallOptions& options,
+// Installs one APK, a bundle (.apks/.xapk), or split APKs.
+int InstallOne(const std::vector<std::string>& input_paths,
+               const InstallOptions& options,
                alinux::package::ApkInfo* out_info, Kind* out_kind) {
-  if (!FileReadable(apk_path)) {
-    std::cerr << "error: cannot read " << apk_path << "\n";
+  if (input_paths.empty()) {
+    std::cerr << "error: missing <file.apk>\n";
     return 1;
   }
-  const std::string absolute = AbsolutePath(apk_path);
-  const alinux::package::ApkInfo info = alinux::package::ParseApk(absolute);
+
+  std::vector<std::string> apk_paths;
+  alinux::package::BundleInfo bundle;
+  bool is_bundle = false;
+  std::string primary_source = AbsolutePath(input_paths.front());
+
+  if (input_paths.size() == 1 &&
+      alinux::package::IsBundleFile(primary_source)) {
+    if (!FileReadable(primary_source)) {
+      std::cerr << "error: cannot read " << input_paths.front() << "\n";
+      return 1;
+    }
+    std::string error;
+    if (!alinux::package::UnpackBundle(primary_source, bundle, error)) {
+      std::cerr << "error: " << input_paths.front() << ": " << error << "\n";
+      return 1;
+    }
+    is_bundle = true;
+    apk_paths = bundle.apk_paths;
+  } else {
+    for (const auto& path : input_paths) {
+      if (!FileReadable(path)) {
+        std::cerr << "error: cannot read " << path << "\n";
+        return 1;
+      }
+      apk_paths.push_back(AbsolutePath(path));
+    }
+  }
+
+  const std::string base_apk = apk_paths.front();
+  const alinux::package::ApkInfo info = alinux::package::ParseApk(base_apk);
   if (info.package_name.empty()) {
-    std::cerr << "error: " << apk_path
+    if (is_bundle) alinux::package::CleanupBundle(bundle);
+    std::cerr << "error: " << base_apk
               << " is not an APK (no readable AndroidManifest.xml)\n";
     return 1;
   }
 
   std::cout << info.label << " (" << info.package_name << ")\n";
-  std::cout << "  version " 
+  std::cout << "  version "
             << (info.version_name.empty() ? "?" : info.version_name)
             << ", minSdk " << info.min_sdk;
+  if (apk_paths.size() > 1) {
+    std::cout << ", " << apk_paths.size() << " split APKs";
+  }
   if (!info.abis.empty()) {
     std::cout << ", native " << info.abis.size() << " ABI(s)";
   }
@@ -196,14 +253,21 @@ int InstallOne(const std::string& apk_path, const InstallOptions& options,
   std::string error;
   const Kind kind = ResolveBackend(options.backend, true, &error);
   if (kind == Kind::kNone) {
+    if (is_bundle) alinux::package::CleanupBundle(bundle);
     std::cerr << "error: " << error << "\n";
     return 1;
   }
   std::cout << "  backend " << alinux::backends::DisplayName(kind) << "\n";
 
-  const Outcome outcome = alinux::backends::Install(kind, absolute, info);
+  const Outcome outcome =
+      apk_paths.size() == 1
+          ? alinux::backends::Install(kind, base_apk, info)
+          : alinux::backends::InstallMultiple(kind, apk_paths, info);
   PrintOutcome(outcome);
-  if (!outcome.ok) return 1;
+  if (!outcome.ok) {
+    if (is_bundle) alinux::package::CleanupBundle(bundle);
+    return 1;
+  }
 
   alinux::registry::Entry entry;
   entry.package_name = info.package_name;
@@ -212,27 +276,43 @@ int InstallOne(const std::string& apk_path, const InstallOptions& options,
   entry.label = info.label;
   entry.activity = info.launchable_activity;
   entry.backend = BackendName(kind);
-  entry.apk_path = absolute;
+  entry.apk_path = primary_source;
   entry.fingerprint = info.fingerprint;
   if (!alinux::registry::Upsert(entry)) {
     std::cerr << "warning: could not update the alinux registry\n";
   }
+
+  if (options.create_desktop) {
+    std::string desktop_path;
+    std::string desktop_err;
+    if (alinux::desktop::InstallShortcut(info, base_apk, &desktop_path,
+                                         &desktop_err)) {
+      std::cout << "  shortcut " << desktop_path << "\n";
+    } else if (!desktop_err.empty()) {
+      std::cerr << "warning: could not create desktop shortcut: " << desktop_err
+                << "\n";
+    }
+  }
+
+  if (is_bundle) alinux::package::CleanupBundle(bundle);
 
   if (out_info) *out_info = info;
   if (out_kind) *out_kind = kind;
   return 0;
 }
 
-int CmdInstall(const std::string& apk_path, const InstallOptions& options) {
-  const int rc = InstallOne(apk_path, options, nullptr, nullptr);
+int CmdInstall(const std::vector<std::string>& apk_paths,
+               const InstallOptions& options) {
+  const int rc = InstallOne(apk_paths, options, nullptr, nullptr);
   if (rc == 0) std::cout << "done\n";
   return rc;
 }
 
-int CmdRun(const std::string& apk_path, const InstallOptions& options) {
+int CmdRun(const std::vector<std::string>& apk_paths,
+           const InstallOptions& options) {
   alinux::package::ApkInfo info;
   Kind kind = Kind::kNone;
-  const int rc = InstallOne(apk_path, options, &info, &kind);
+  const int rc = InstallOne(apk_paths, options, &info, &kind);
   if (rc != 0) return rc;
 
   const std::string activity =
@@ -283,6 +363,7 @@ int CmdUninstall(const std::string& package_name, const std::string& backend) {
   std::string error;
   const Kind kind = ResolveBackend(backend, true, &error);
   if (kind == Kind::kNone) {
+    alinux::desktop::RemoveShortcut(package_name);
     if (alinux::registry::Remove(package_name)) {
       std::cout << "removed " << package_name
                 << " from the alinux index (runtime unavailable)\n";
@@ -293,6 +374,7 @@ int CmdUninstall(const std::string& package_name, const std::string& backend) {
   }
   const Outcome outcome = alinux::backends::Uninstall(kind, package_name);
   PrintOutcome(outcome);
+  alinux::desktop::RemoveShortcut(package_name);
   const bool index_removed = alinux::registry::Remove(package_name);
   if (!outcome.ok && !index_removed) return 1;
   if (!outcome.ok && index_removed) {
@@ -372,9 +454,7 @@ int CmdUi(const std::string& backend) {
   return outcome.ok ? 0 : 1;
 }
 
-int CmdBackends() {
-  const std::vector<alinux::backends::Status> statuses =
-      alinux::backends::DetectAll();
+void PrintBackends(const std::vector<alinux::backends::Status>& statuses) {
   std::cout << Pad("BACKEND", 12) << Pad("NAME", 42) << "STATE\n";
   for (const auto& status : statuses) {
     std::string state = "not installed";
@@ -391,7 +471,70 @@ int CmdBackends() {
       std::cout << "  fix      " << status.remediation << "\n";
     }
   }
+}
+
+int CmdBackends() {
+  PrintBackends(alinux::backends::DetectAll());
   return 0;
+}
+
+int CmdShortcut(const std::vector<std::string>& args) {
+  const std::string action = args.empty() ? "sync" : args[0];
+  if (action == "sync") {
+    std::vector<alinux::registry::Entry> entries;
+    alinux::registry::Load(&entries);
+    if (entries.empty()) {
+      std::cout << "no apps in registry\n";
+      return 0;
+    }
+    int created = 0;
+    for (const auto& entry : entries) {
+      std::string path;
+      std::string err;
+      if (alinux::desktop::InstallShortcutFromEntry(entry, &path, &err)) {
+        std::cout << "  " << entry.package_name << " -> " << path << "\n";
+        ++created;
+      } else {
+        std::cerr << "warning: " << entry.package_name << ": " << err << "\n";
+      }
+    }
+    std::cout << "synced " << created << " desktop shortcut(s)\n";
+    return 0;
+  }
+  if (action == "add") {
+    if (args.size() < 2) {
+      std::cerr << "error: missing <package>\n";
+      return 1;
+    }
+    alinux::registry::Entry entry;
+    if (!alinux::registry::Find(args[1], &entry)) {
+      std::cerr << "error: package '" << args[1]
+                << "' is not in the alinux registry\n";
+      return 1;
+    }
+    std::string path;
+    std::string err;
+    if (!alinux::desktop::InstallShortcutFromEntry(entry, &path, &err)) {
+      std::cerr << "error: " << err << "\n";
+      return 1;
+    }
+    std::cout << "created " << path << "\n";
+    return 0;
+  }
+  if (action == "remove" || action == "rm") {
+    if (args.size() < 2) {
+      std::cerr << "error: missing <package>\n";
+      return 1;
+    }
+    if (alinux::desktop::RemoveShortcut(args[1])) {
+      std::cout << "removed desktop shortcut for " << args[1] << "\n";
+      return 0;
+    }
+    std::cout << "no desktop shortcut found for " << args[1] << "\n";
+    return 0;
+  }
+  std::cerr << "error: expected 'shortcut sync|add <pkg>|remove <pkg>'\n";
+  return 1;
 }
 
 bool PathExists(const std::string& path) {
@@ -451,14 +594,27 @@ int CmdDoctor() {
   std::cout << "  registry      " << alinux::registry::RegistryPath() << " ("
             << entries.size() << " app(s))\n\n";
 
-  CmdBackends();
+  const std::vector<alinux::backends::Status> statuses =
+      alinux::backends::DetectAll();
+  PrintBackends(statuses);
 
-  const Kind kind = alinux::backends::AutoSelect();
+  Kind kind = Kind::kNone;
+  for (const auto& status : statuses) {
+    if (status.ready) {
+      kind = status.kind;
+      break;
+    }
+  }
   std::cout << "\n";
   if (kind == Kind::kNone) {
-    const alinux::backends::Status waydroid =
-        alinux::backends::Detect(Kind::kWaydroid);
-    if (!waydroid.installed) {
+    bool waydroid_installed = false;
+    for (const auto& status : statuses) {
+      if (status.kind == Kind::kWaydroid) {
+        waydroid_installed = status.installed;
+        break;
+      }
+    }
+    if (!waydroid_installed) {
       std::cout << "Verdict: no Android runtime installed.\n"
                    "Next:    alinux setup        (installs Waydroid, needs "
                    "sudo)\n";
@@ -553,7 +709,7 @@ int main(int argc, char** argv) {
   if (command == "--check-env") return CmdDoctor();
   if (command == "--install" && args.size() >= 2) {
     InstallOptions options;
-    return CmdInstall(args[1], options);
+    return CmdInstall({args[1]}, options);
   }
   if (command == "--launch" && args.size() >= 2) {
     LaunchOptions options;
@@ -571,6 +727,7 @@ int main(int argc, char** argv) {
   std::string backend;
   std::string activity;
   bool assume_yes = false;
+  bool create_desktop = true;
   std::vector<std::string> positional;
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string& arg = args[i];
@@ -584,6 +741,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--yes" || arg == "-y") {
       assume_yes = true;
+      continue;
+    }
+    if (arg == "--no-desktop") {
+      create_desktop = false;
       continue;
     }
     if (arg == "--help" || arg == "-h") {
@@ -609,20 +770,29 @@ int main(int argc, char** argv) {
     return CmdInfo(apk);
   }
   if (command == "install") {
-    const std::string apk = argument(0, "<file.apk>");
-    if (apk.empty()) return 1;
+    if (positional.empty()) {
+      std::cerr << "error: missing <file.apk>\n";
+      return 1;
+    }
     InstallOptions options;
     options.backend = backend;
     options.activity = activity;
-    return CmdInstall(apk, options);
+    options.create_desktop = create_desktop;
+    return CmdInstall(positional, options);
   }
   if (command == "run" || command == "open") {
-    const std::string apk = argument(0, "<file.apk>");
-    if (apk.empty()) return 1;
+    if (positional.empty()) {
+      std::cerr << "error: missing <file.apk>\n";
+      return 1;
+    }
     InstallOptions options;
     options.backend = backend;
     options.activity = activity;
-    return CmdRun(apk, options);
+    options.create_desktop = create_desktop;
+    return CmdRun(positional, options);
+  }
+  if (command == "shortcut" || command == "shortcuts") {
+    return CmdShortcut(positional);
   }
   if (command == "launch" || command == "start") {
     const std::string package_name = argument(0, "<package>");

@@ -17,8 +17,10 @@ apps, and this document does not pretend otherwise.
 | Component | File(s) | State |
 |-----------|---------|-------|
 | Binary `AndroidManifest.xml` reader (UTF-8/UTF-16 pools, typed attributes) | `src/axml.cpp` | Implemented and unit tested |
-| ZIP/APK reader (ZIP64, raw deflate loop), extraction, v1/v2/v3 signature detection | `src/apk.cpp` | Implemented |
+| Compiled `resources.arsc` reader (labels, icons, locale/density fallback) | `src/arsc.cpp` | Implemented and unit tested |
+| ZIP/APK/bundle (`.apks`/`.xapk`) reader, extraction, v1/v2/v3 signatures | `src/apk.cpp` | Implemented |
 | `MAIN`/`LAUNCHER` activity resolution, permissions, ABIs, component counts | `src/apk.cpp` | Implemented |
+| Freedesktop `.desktop` launcher & icon integration | `src/desktop.cpp` | Implemented and unit tested |
 | Install registry (`~/.local/share/alinux/packages.tsv`) | `src/registry.cpp` | Implemented |
 | Runtime back ends: Waydroid, Android SDK emulator, Anbox | `src/backends.cpp` | Implemented |
 | Provisioning and diagnosis (`setup`, `doctor`) | `src/backends.cpp`, `src/cli.cpp` | Implemented |

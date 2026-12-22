@@ -32,6 +32,8 @@ struct ApkInfo {
   std::vector<std::string> warnings;     // non-fatal parser observations
 
   std::string icon_entry;   // best-effort icon path inside the archive
+  uint32_t label_res_id = 0;
+  uint32_t icon_res_id = 0;
   uint64_t apk_size = 0;
   uint64_t fingerprint = 0; // size + edge hashes, detects a changed file
 
@@ -40,6 +42,24 @@ struct ApkInfo {
   bool signature_scheme_v2 = false;
   bool signature_scheme_v3 = false;
 };
+
+// Result of unpacking a split-APK bundle (.apks or .xapk).
+struct BundleInfo {
+  std::string temp_dir;                // caller cleans up via CleanupBundle
+  std::string base_apk;                // primary APK containing the manifest
+  std::vector<std::string> apk_paths;  // all APKs (base first when known)
+  std::string package_name;            // optional hint from manifest.json
+};
+
+// True if path ends with .apks or .xapk (case-insensitive).
+bool IsBundleFile(const std::string& path);
+
+// Extract a .apks or .xapk bundle into a temporary directory.
+bool UnpackBundle(const std::string& bundle_path, BundleInfo& out,
+                  std::string& error);
+
+// Remove the temporary directory created by UnpackBundle.
+void CleanupBundle(const BundleInfo& bundle);
 
 // Parse an APK file without extracting it.
 ApkInfo ParseApk(const std::string& apk_path);

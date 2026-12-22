@@ -3,11 +3,15 @@
 // The manifest test builds a real binary XML document in memory, so the parser
 // is verified even when no APK is available on the machine.
 
+#include "alinux/desktop.h"
 #include "alinux/package.h"
 #include "alinux/registry.h"
+#include "arsc.h"
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -270,6 +274,226 @@ void TestRegistry() {
   Check(alinux::registry::Remove("com.example.demo"), "registry remove");
   Check(!alinux::registry::Find("com.example.demo", &loaded),
         "removed entry is gone");
+
+  ::unlink((dir + "/packages.tsv").c_str());
+  ::rmdir(dir.c_str());
+}
+
+// Build a UTF-8 ResStringPool chunk.
+std::vector<uint8_t> BuildUtf8StringPool(
+    const std::vector<std::string>& strings) {
+  std::vector<uint8_t> pool;
+  const uint32_t count = static_cast<uint32_t>(strings.size());
+  const uint32_t header = 28;
+  const uint32_t offsets_size = count * 4;
+  uint32_t data_size = 0;
+  for (const auto& text : strings) {
+    data_size += 2 + static_cast<uint32_t>(text.size()) + 1;
+  }
+  const uint32_t strings_start = header + offsets_size;
+
+  Put16(pool, 0x0001);      // RES_STRING_POOL_TYPE
+  Put16(pool, 28);          // header size
+  Put32(pool, strings_start + data_size);
+  Put32(pool, count);
+  Put32(pool, 0);           // style count
+  Put32(pool, 0x00000100u); // UTF-8 flag
+  Put32(pool, strings_start);
+  Put32(pool, 0);
+
+  uint32_t offset = 0;
+  for (const auto& text : strings) {
+    Put32(pool, offset);
+    offset += 2 + static_cast<uint32_t>(text.size()) + 1;
+  }
+  for (const auto& text : strings) {
+    pool.push_back(static_cast<uint8_t>(text.size()));
+    pool.push_back(static_cast<uint8_t>(text.size()));
+    for (char c : text) pool.push_back(static_cast<uint8_t>(c));
+    pool.push_back(0);
+  }
+  return pool;
+}
+
+std::vector<uint8_t> BuildResTypeChunk(uint8_t type_id, uint16_t density,
+                                       const char lang[2],
+                                       const std::vector<uint32_t>& str_idxs) {
+  std::vector<uint8_t> chunk;
+  const uint16_t header_size = 20 + 20;  // ResTable_type base + 20-byte config
+  const uint32_t offsets_size = static_cast<uint32_t>(str_idxs.size()) * 4;
+  const uint32_t entries_start = header_size + offsets_size;
+  const uint32_t entries_size = static_cast<uint32_t>(str_idxs.size()) * 16;
+
+  Put16(chunk, 0x0201);  // RES_TABLE_TYPE_TYPE
+  Put16(chunk, header_size);
+  Put32(chunk, entries_start + entries_size);
+  chunk.push_back(type_id);
+  chunk.push_back(0);  // flags
+  Put16(chunk, 0);     // reserved
+  Put32(chunk, static_cast<uint32_t>(str_idxs.size()));
+  Put32(chunk, entries_start);
+
+  // ResTable_config (20 bytes)
+  Put32(chunk, 20);  // cfg size
+  Put32(chunk, 0);   // imsi (mcc/mnc)
+  chunk.push_back(static_cast<uint8_t>(lang[0]));
+  chunk.push_back(static_cast<uint8_t>(lang[1]));
+  chunk.push_back(0);  // country[0]
+  chunk.push_back(0);  // country[1]
+  chunk.push_back(0);  // orientation (offset 12)
+  chunk.push_back(0);  // touchscreen (offset 13)
+  Put16(chunk, density);  // density (offset 14)
+  Put32(chunk, 0);     // input (offset 16)
+
+  for (size_t i = 0; i < str_idxs.size(); ++i) {
+    Put32(chunk, static_cast<uint32_t>(i * 16));
+  }
+  for (uint32_t idx : str_idxs) {
+    // ResTable_entry (8 bytes)
+    Put16(chunk, 8);  // size
+    Put16(chunk, 0);  // flags
+    Put32(chunk, 0);  // key
+    // Res_value (8 bytes)
+    Put16(chunk, 8);  // size
+    chunk.push_back(0);
+    chunk.push_back(0x03);  // TYPE_STRING
+    Put32(chunk, idx);
+  }
+  return chunk;
+}
+
+void TestArscParsing() {
+  const std::vector<std::string> strings = {
+      "Real App Name",                          // 0: default locale label
+      "Nom Reel",                               // 1: fr locale label
+      "res/mipmap-mdpi/ic_launcher.png",        // 2: mdpi icon
+      "res/mipmap-xxxhdpi/ic_launcher.png",     // 3: xxxhdpi icon
+      "res/mipmap-anydpi/ic_launcher.xml",      // 4: xml adaptive icon
+  };
+
+  std::vector<uint8_t> table;
+  Put16(table, 0x0002);  // RES_TABLE_TYPE
+  Put16(table, 12);      // header size
+  Put32(table, 0);       // total size (patched below)
+  Put32(table, 1);       // packageCount
+
+  const auto pool = BuildUtf8StringPool(strings);
+  table.insert(table.end(), pool.begin(), pool.end());
+
+  // Package chunk (288-byte header)
+  std::vector<uint8_t> pkg(288, 0);
+  // Write package header directly into first 12 bytes
+  pkg[0] = 0x00; pkg[1] = 0x02;  // RES_TABLE_PACKAGE_TYPE
+  pkg[2] = 0x20; pkg[3] = 0x01;  // header_size = 288
+  pkg[8] = 0x7f; pkg[9] = 0x00; pkg[10] = 0x00; pkg[11] = 0x00;  // pkg id 0x7f
+
+  const char default_lang[2] = {0, 0};
+  const char fr_lang[2] = {'f', 'r'};
+  const auto str_default = BuildResTypeChunk(0x01, 0, default_lang, {0});
+  const auto str_fr = BuildResTypeChunk(0x01, 0, fr_lang, {1});
+  const auto icon_mdpi = BuildResTypeChunk(0x02, 160, default_lang, {2});
+  const auto icon_xxxhdpi = BuildResTypeChunk(0x02, 640, default_lang, {3});
+  const auto icon_xml = BuildResTypeChunk(0x02, 0xFFFE, default_lang, {4});
+
+  pkg.insert(pkg.end(), str_default.begin(), str_default.end());
+  pkg.insert(pkg.end(), str_fr.begin(), str_fr.end());
+  pkg.insert(pkg.end(), icon_mdpi.begin(), icon_mdpi.end());
+  pkg.insert(pkg.end(), icon_xxxhdpi.begin(), icon_xxxhdpi.end());
+  pkg.insert(pkg.end(), icon_xml.begin(), icon_xml.end());
+  Patch32(pkg, 4, static_cast<uint32_t>(pkg.size()));
+
+  table.insert(table.end(), pkg.begin(), pkg.end());
+  Patch32(table, 4, static_cast<uint32_t>(table.size()));
+
+  alinux::package::arsc::ResourceTable parsed;
+  std::string error;
+  const bool ok = alinux::package::arsc::Parse(table, parsed, &error);
+  Check(ok, "resources.arsc parses (" + error + ")");
+  if (!ok) return;
+
+  std::string label;
+  Check(parsed.ResolveString(0x7f010000u, &label), "resolve label id");
+  CheckEqual(label, "Real App Name", "default locale preferred over fr");
+
+  std::string icon;
+  Check(parsed.ResolveIconPath(0x7f020000u, &icon), "resolve icon id");
+  CheckEqual(icon, "res/mipmap-xxxhdpi/ic_launcher.png",
+             "highest-density raster icon preferred over mdpi and xml");
+
+  std::vector<uint8_t> junk = {0x01, 0x02, 0x03};
+  Check(!alinux::package::arsc::Parse(junk, parsed, &error),
+        "malformed resources.arsc rejected");
+}
+
+void TestManifestResourceRefs() {
+  const std::vector<std::string> strings = {
+      "manifest",          // 0
+      "package",           // 1
+      "com.example.refs",  // 2
+      "application",       // 3
+      "label",             // 4
+      "icon",              // 5
+  };
+  std::vector<uint8_t> doc;
+  Put16(doc, 0x0003);
+  Put16(doc, 8);
+  Put32(doc, 0);
+  const auto pool = BuildStringPool(strings);
+  doc.insert(doc.end(), pool.begin(), pool.end());
+  auto append = [&doc](const std::vector<uint8_t>& c) {
+    doc.insert(doc.end(), c.begin(), c.end());
+  };
+  append(StartElement(0, {{1, 0x03, 2}}));
+  append(StartElement(3, {{4, 0x01, 0x7f010001u}, {5, 0x01, 0x7f020002u}}));
+  append(EndElement(3));
+  append(EndElement(0));
+  Patch32(doc, 4, static_cast<uint32_t>(doc.size()));
+
+  alinux::package::ApkInfo info;
+  std::string error;
+  Check(alinux::package::ParseManifestBytes(doc, info, error),
+        "manifest with resource refs parses");
+  Check(info.label_res_id == 0x7f010001u, "label_res_id extracted");
+  Check(info.icon_res_id == 0x7f020002u, "icon_res_id extracted");
+}
+
+void TestDesktopShortcuts() {
+  const std::string data_dir =
+      "/tmp/alinux-test-xdg-" + std::to_string(getpid());
+  setenv("XDG_DATA_HOME", data_dir.c_str(), 1);
+
+  alinux::package::ApkInfo info;
+  info.package_name = "com.example.shortcut";
+  info.label = "Shortcut\nApp";
+
+  std::string path;
+  std::string error;
+  Check(alinux::desktop::InstallShortcut(info, "", &path, &error),
+        "desktop shortcut created (" + error + ")");
+
+  std::ifstream in(path);
+  std::ostringstream contents;
+  contents << in.rdbuf();
+  const std::string text = contents.str();
+  Check(text.find("Name=Shortcut App\n") != std::string::npos,
+        "desktop entry Name sanitized");
+  Check(text.find("Exec=alinux launch com.example.shortcut\n") !=
+            std::string::npos,
+        "desktop entry Exec matches package");
+
+  Check(alinux::desktop::RemoveShortcut("com.example.shortcut"),
+        "desktop shortcut removed");
+  Check(!alinux::desktop::RemoveShortcut("com.example.shortcut"),
+        "removing missing shortcut returns false");
+
+  ::rmdir((data_dir + "/applications").c_str());
+  ::rmdir(data_dir.c_str());
+}
+
+void TestBundleDetection() {
+  Check(alinux::package::IsBundleFile("app.apks"), ".apks detected");
+  Check(alinux::package::IsBundleFile("App.XAPK"), ".XAPK detected");
+  Check(!alinux::package::IsBundleFile("app.apk"), ".apk is not a bundle");
 }
 
 void TestRealApk(const std::string& path) {
@@ -293,6 +517,10 @@ int main(int argc, char** argv) {
   TestManifestParsing();
   TestMalformedInput();
   TestRegistry();
+  TestArscParsing();
+  TestManifestResourceRefs();
+  TestDesktopShortcuts();
+  TestBundleDetection();
 
   const char* apk = argc > 1 ? argv[1] : getenv("ALINUX_TEST_APK");
   if (apk && *apk) {

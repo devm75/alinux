@@ -1,4 +1,5 @@
 #include "alinux/backends.h"
+#include "alinux/registry.h"
 
 #include "proc.h"
 
@@ -41,7 +42,7 @@ bool MakeDirs(const std::string& path) {
 }
 
 std::string LogFile(const std::string& name) {
-  const std::string dir = HomeDir() + "/.local/share/alinux/logs";
+  const std::string dir = registry::StateDir() + "/logs";
   MakeDirs(dir);
   return dir + "/" + name;
 }
@@ -124,7 +125,8 @@ struct ContainerStatus {
   std::string raw;
 };
 
-bool ParseStatusLine(const std::string& raw, const std::string& key) {
+bool ParseStatusLine(const std::string& raw, const std::string& key,
+                     bool allow_frozen = false) {
   std::istringstream stream(raw);
   std::string line;
   while (std::getline(stream, line)) {
@@ -132,7 +134,8 @@ bool ParseStatusLine(const std::string& raw, const std::string& key) {
     if (colon == std::string::npos) continue;
     if (Trim(line.substr(0, colon)) != key) continue;
     const std::string value = Trim(line.substr(colon + 1));
-    return value.rfind("RUNNING", 0) == 0 || value.rfind("STARTED", 0) == 0;
+    return value.rfind("RUNNING", 0) == 0 || value.rfind("STARTED", 0) == 0 ||
+           (allow_frozen && value.rfind("FROZEN", 0) == 0);
   }
   return false;
 }
@@ -142,7 +145,7 @@ ContainerStatus QueryWaydroidStatus() {
   const proc::Result result = proc::Run({"waydroid", "status"}, true, true, 20000);
   status.raw = result.Combined();
   status.session_running = ParseStatusLine(status.raw, "Session");
-  status.container_running = ParseStatusLine(status.raw, "Container");
+  status.container_running = ParseStatusLine(status.raw, "Container", true);
   return status;
 }
 
@@ -203,10 +206,29 @@ Outcome WaydroidInstall(const std::string& apk_path,
                     "Waydroid rejected the APK");
 }
 
+Outcome WaydroidList(std::vector<std::string>* out);
+
 Outcome WaydroidLaunch(const std::string& package_name,
                        const std::string& activity) {
   const Outcome session = WaydroidEnsureSession();
   if (!session.ok) return session;
+
+  // Verify the package is actually installed in Waydroid before launching,
+  // because `waydroid app launch` exits 0 even when a package is missing.
+  std::vector<std::string> installed;
+  if (WaydroidList(&installed).ok && !installed.empty()) {
+    bool found = false;
+    for (const auto& pkg : installed) {
+      if (pkg == package_name) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return Failure(package_name + " is not installed in Waydroid",
+                     "install it first: alinux install <file.apk>");
+    }
+  }
 
   if (!activity.empty()) {
     const std::string component = package_name + "/" + activity;
@@ -242,8 +264,9 @@ Outcome WaydroidUninstall(const std::string& package_name) {
 }
 
 Outcome WaydroidList(std::vector<std::string>* out) {
-  const proc::Result result = proc::Run(
-      {"waydroid", "shell", "pm", "list", "packages", "-3"}, true, true, 60000);
+  // `waydroid app list` does not require root (unlike `waydroid shell`).
+  const proc::Result result =
+      proc::Run({"waydroid", "app", "list"}, true, true, 60000);
   if (!result.started || result.exit_code != 0) {
     return FromResult(result, std::string(), "could not list Waydroid packages");
   }
@@ -251,14 +274,47 @@ Outcome WaydroidList(std::vector<std::string>* out) {
   std::string line;
   while (std::getline(stream, line)) {
     const std::string entry = Trim(line);
-    if (entry.rfind("package:", 0) == 0) {
-      out->push_back(entry.substr(8));
+    if (entry.rfind("packageName:", 0) == 0) {
+      const std::string pkg = Trim(entry.substr(12));
+      if (!pkg.empty()) out->push_back(pkg);
     }
   }
   return Success("listed " + std::to_string(out->size()) + " package(s)");
 }
 
-// @@BACKENDS_WAYDROID_OPS@@
+std::vector<std::string> AdbDevicesImpl();
+std::vector<std::string> EmulatorCommand(const std::string& serial);
+
+Outcome WaydroidInstallMultiple(const std::vector<std::string>& apk_paths,
+                                const std::string& package_name) {
+  if (apk_paths.empty()) return Failure("no APK files provided");
+  if (apk_paths.size() == 1) {
+    return WaydroidInstall(apk_paths.front(), package_name);
+  }
+  const Outcome session = WaydroidEnsureSession();
+  if (!session.ok) return session;
+
+  // Prefer `adb install-multiple` when adb can reach the Waydroid device.
+  std::vector<std::string> devices = AdbDevicesImpl();
+  if (!devices.empty()) {
+    std::vector<std::string> command = EmulatorCommand(devices.front());
+    command.insert(command.end(), {"install-multiple", "-r", "-g"});
+    command.insert(command.end(), apk_paths.begin(), apk_paths.end());
+    const proc::Result result = proc::Run(command, true, true, 300000);
+    if (result.exit_code == 0 &&
+        result.Combined().find("Success") != std::string::npos) {
+      return Success("installed split APK " + package_name + " into Waydroid",
+                     result.Combined());
+    }
+    return Failure("Waydroid rejected the split APK bundle",
+                   result.Combined());
+  }
+
+  return Failure(
+      "split APK bundles require adb connected to Waydroid",
+      "connect Waydroid to adb (adb connect <waydroid-ip>:5555) or use a "
+      "single universal APK");
+}
 
 std::string SdkRootImpl() {
   const char* env_vars[] = {"ANDROID_SDK_ROOT", "ANDROID_HOME"};
@@ -408,6 +464,32 @@ Outcome EmulatorInstall(const std::string& apk_path,
   return Failure("the emulator rejected the APK", combined);
 }
 
+Outcome EmulatorInstallMultiple(const std::vector<std::string>& apk_paths,
+                                const std::string& package_name) {
+  if (apk_paths.empty()) return Failure("no APK files provided");
+  if (apk_paths.size() == 1) {
+    return EmulatorInstall(apk_paths.front(), package_name);
+  }
+  const Outcome ready = EmulatorEnsureDevice();
+  if (!ready.ok) return ready;
+  std::vector<std::string> command = EmulatorCommand(AdbDevicesImpl().front());
+  command.insert(command.end(), {"install-multiple", "-r", "-g"});
+  command.insert(command.end(), apk_paths.begin(), apk_paths.end());
+  const proc::Result result = proc::Run(command, true, true, 300000);
+  const std::string combined = result.Combined();
+  if (combined.find("INSTALL_FAILED_CPU_ABI_INCOMPATIBLE") !=
+      std::string::npos) {
+    return Failure("APK contains native libraries for another CPU architecture",
+                   combined);
+  }
+  if (result.exit_code == 0 &&
+      combined.find("Success") != std::string::npos) {
+    return Success("installed split APK " + package_name + " on the emulator",
+                   combined);
+  }
+  return Failure("the emulator rejected the split APK bundle", combined);
+}
+
 Outcome EmulatorLaunch(const std::string& package_name,
                        const std::string& activity) {
   const Outcome ready = EmulatorEnsureDevice();
@@ -548,7 +630,6 @@ Outcome NativeUnavailable() {
       "backend for running apps.");
 }
 
-// @@BACKENDS_ANBOX@@
 
 Status BuildWaydroidStatus() {
   Status status;
@@ -733,6 +814,26 @@ Outcome Install(Kind kind, const std::string& apk_path,
     case Kind::kEmulator: return EmulatorInstall(apk_path, info.package_name);
     case Kind::kAnbox: return AnboxInstall(apk_path, info.package_name);
     case Kind::kNative: return NativeUnavailable();
+    default:
+      return Failure("no Android runtime available",
+                     "run 'alinux doctor' to see what is missing");
+  }
+}
+
+Outcome InstallMultiple(Kind kind, const std::vector<std::string>& apk_paths,
+                        const package::ApkInfo& info) {
+  if (apk_paths.size() == 1) {
+    return Install(kind, apk_paths.front(), info);
+  }
+  switch (kind) {
+    case Kind::kWaydroid:
+      return WaydroidInstallMultiple(apk_paths, info.package_name);
+    case Kind::kEmulator:
+      return EmulatorInstallMultiple(apk_paths, info.package_name);
+    case Kind::kAnbox:
+      return Failure("Anbox does not support split APK installs");
+    case Kind::kNative:
+      return NativeUnavailable();
     default:
       return Failure("no Android runtime available",
                      "run 'alinux doctor' to see what is missing");
