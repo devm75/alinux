@@ -1,0 +1,13 @@
+build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+rootfs/
+data/

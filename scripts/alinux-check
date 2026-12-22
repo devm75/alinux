@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+#
+# alinux-check — verify that the host meets alinux prerequisites.
+#
+# Exits 0 if everything looks usable, 1 if mandatory items are missing.
+# Non-fatal warnings are printed for optional features.
+
+set -uo pipefail
+
+RED=$'\e[31m'
+GREEN=$'\e[32m'
+YELLOW=$'\e[33m'
+RESET=$'\e[0m'
+
+ok()   { printf "%s[OK]%s   %s\n" "$GREEN" "$RESET" "$1"; }
+warn() { printf "%s[WARN]%s  %s\n" "$YELLOW" "$RESET" "$1"; }
+fail() { printf "%s[FAIL]%s  %s\n" "$RED" "$RESET" "$1"; }
+
+errors=0
+
+# --- Compiler / build tools -----------------------------------------------
+for tool in gcc g++ cmake ninja-build git; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    ok "$tool found ($(command -v "$tool"))"
+  else
+    fail "$tool not installed"
+    errors=$((errors + 1))
+  fi
+done
+
+# --- Libraries (pkg-config where available) -------------------------------
+for lib in wayland-client wayland-egl egl gbm drm libinput pipewire-0.3 \
+           openssl zlib protobuf-c; do
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists "$lib" 2>/dev/null; then
+    ok "library $lib present"
+  else
+    warn "library $lib not found via pkg-config (may still be installed)"
+  fi
+done
+
+# --- Kernel namespaces ----------------------------------------------------
+ns_ok=true
+for ns in user mount pid net ipc uts cgroup; do
+  if ls /proc/self/ns/"$ns" >/dev/null 2>&1; then
+    ok "namespace $ns available"
+  else
+    fail "namespace $ns unavailable"
+    ns_ok=false
+    errors=$((errors + 1))
+  fi
+done
+
+# --- Android-specific kernel interfaces -----------------------------------
+if [ -e /dev/binder ] || [ -e /dev/binderfs ] || \
+   grep -q binder /proc/filesystems 2>/dev/null || \
+   modprobe -n -q binder_linux 2>/dev/null; then
+  ok "binder interface available (kernel module or binderfs)"
+else
+  warn "binder not detected — userspace binder emulator will be used (slower)"
+fi
+
+if [ -e /dev/ashmem ] || grep -q ashmem /proc/filesystems 2>/dev/null || \
+   modprobe -n -q ashmem 2>/dev/null; then
+  ok "ashmem interface available"
+else
+  warn "ashmem not detected — memfd fallback will be used"
+fi
+
+# --- seccomp / capabilities -----------------------------------------------
+if grep -q Seccomp /proc/self/status 2>/dev/null; then
+  ok "seccomp available"
+else
+  warn "seccomp status not readable"
+fi
+
+if [ -e /proc/sys/kernel/cap_last_cap ] 2>/dev/null || capsh --print >/dev/null 2>&1; then
+  ok "capabilities interface present"
+else
+  warn "capability tools not found"
+fi
+
+# --- User namespace unprivileged cloning ----------------------------------
+if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+  val=$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 0)
+  if [ "$val" = "1" ]; then
+    ok "unprivileged user namespaces enabled"
+  else
+    warn "unprivileged user namespaces disabled (set kernel.unprivileged_userns_clone=1)"
+  fi
+else
+  ok "unprivileged user namespaces sysctl not present (usually fine)"
+fi
+
+# --- Version --------------------------------------------------------------
+echo
+echo "alinux environment check complete: $errors error(s)."
+if [ "$errors" -eq 0 ]; then
+  exit 0
+else
+  exit 1
+fi
