@@ -114,6 +114,7 @@ RegionInfo CreateRegion(const std::string& name, size_t size) {
 }
 
 int DupIntoPid(int target_pid, int host_fd) {
+  (void)target_pid;  // fd passing into another process is not wired up yet
   // Duplicate the host fd into the target process's fd table using
   // process_vm_writev is not appropriate for fds; instead use
   // /proc/<pid>/fd and SCM_RIGHTS over a Unix socket. For simplicity we

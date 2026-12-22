@@ -9,7 +9,7 @@ namespace alinux {
 
 // Version of the daemon / protocol, bumped with each release.
 inline constexpr uint32_t kVersionMajor = 0;
-inline constexpr uint32_t kVersionMinor = 1;
+inline constexpr uint32_t kVersionMinor = 2;
 inline constexpr uint32_t kVersionPatch = 0;
 
 // Error codes returned by the daemon and CLI tools.

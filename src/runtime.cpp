@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>

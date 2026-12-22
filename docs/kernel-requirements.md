@@ -1,77 +1,78 @@
-# Host kernel requirements for alinux
+# Host requirements for alinux
 
-`alinux` shares the host kernel with the Android container. Most of Android's
-special requirements are implemented in userspace, but a few kernel interfaces
-make the experience much better.
+`alinux` runs Android applications in an Android user-space that shares the host
+kernel. This document lists what the host must provide, what `alinux setup`
+does about it, and how to verify each item.
 
-## Mandatory
-
-| Feature | Why | Ubuntu status |
-|---------|-----|---------------|
-| User namespaces (`CLONE_NEWUSER`) | Run container without host root; map container uid 0 to your user | Enabled on Ubuntu desktop kernels |
-| Mount namespaces (`CLONE_NEWNS`) | Private mount namespace for the Android rootfs | Standard |
-| PID namespaces (`CLONE_NEWPID`) | Android sees its own init/PID 1 (Zygote) | Standard |
-| Network namespaces (`CLONE_NEWNET`) | Isolated Android network stack | Standard |
-| seccomp-bpf | Sandbox the daemon and app processes | Standard |
-| cgroup v2 | Resource limits for the container | Ubuntu 22.04+ |
-
-Check at runtime:
+Check everything at once:
 
 ```bash
-ls -l /proc/self/ns/{user,mount,pid,net,ipc,uts,cgroup}
+alinux doctor
 ```
 
-## Strongly recommended
+## Required for the Waydroid backend
 
-### Binder (`/dev/binder` + `binderfs`)
+| Requirement | Why | How to verify | Fix |
+|-------------|-----|---------------|-----|
+| Wayland session | Waydroid presents each Android window as a Wayland surface | `echo $XDG_SESSION_TYPE` prints `wayland` | log in with the Wayland session (GNOME / Plasma Wayland / Sway) |
+| `binder_linux` module | Android services and apps talk over Binder; Waydroid uses the kernel driver, not a proxy | `grep -w binder /proc/filesystems`, `ls /dev/binder` | `sudo modprobe binder_linux` |
+| binderfs mount | Provides the `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` nodes | `ls /dev/binder*` | started automatically by `waydroid-container.service` |
+| `waydroid` package | The Android user-space container | `command -v waydroid` | `sudo apt install waydroid` |
+| Android system image | The actual Android filesystem (~700 MiB) | `ls /var/lib/waydroid/images/system.img` | `sudo waydroid init` |
+| container service | Runs the root side of the container | `systemctl status waydroid-container` | `sudo systemctl enable --now waydroid-container` |
+| user session | Per-user session manager that owns the windows | `waydroid status` shows `Session: RUNNING` | `alinux session start` |
 
-Android system services talk to each other over Binder IPC. `alinux` prefers
-the kernel binder driver:
+`alinux setup --yes` performs the last five steps in order, prompting for the
+sudo password; the shell equivalent is `./scripts/alinux-setup`.
+
+### Why `modprobe` is needed
+
+Ubuntu kernels ship `binder_linux` as a module in `linux-modules-extra-$(uname -r)`
+(`/lib/modules/$(uname -r)/kernel/drivers/android/binder_linux.ko*`). It is not
+loaded by default because nothing else on a desktop needs it. Loading it
+registers binderfs; the Waydroid container service then mounts binderfs and
+creates the device nodes inside the container. To make it permanent:
 
 ```bash
-sudo modprobe binder_linux
-mount -t binder binder /dev/binderfs   # or use alinux's setup helper
+echo binder_linux | sudo tee /etc/modules-load.d/waydroid.conf
 ```
 
-Ubuntu 5.15+ kernels ship `binder_linux`. If it is missing, `alinux` falls back
-to a userspace Binder emulator (works, but slower).
+`alinux setup` writes that file too.
 
-Check:
-```bash
-ls /dev/binder
-grep binder /proc/filesystems
-lsmod | grep binder
-```
+## Required for the Android SDK emulator backend
 
-### Ashmem (`/dev/ashmem`)
+| Requirement | Why | Verify | Fix |
+|-------------|-----|--------|-----|
+| Android SDK platform-tools (`adb`) | Transport for install/launch | `adb version` | install platform-tools, or set `ANDROID_SDK_ROOT` |
+| Android SDK emulator | Runs the AVD | `emulator -list-avds` | install via Android Studio's SDK Manager |
+| A bootable AVD with a system image | A real Android instance | the AVD's directory contains `system.img` | SDK Manager → system image; create a device |
+| `/dev/kvm` (optional but strongly recommended) | Hardware acceleration | `ls -l /dev/kvm` | add your user to the `kvm` group, enable VT-x/AMD-V in firmware |
 
-Ashmem provides purgeable shared memory used by the graphics stack and bitmap
-decoding. If the kernel module is unavailable, `alinux` uses `memfd_create`
-with seals as a drop-in replacement.
+The emulator backend needs no root and no binder module, but it boots a separate
+kernel and is considerably slower than Waydroid.
 
-Check:
-```bash
-ls /dev/ashmem
-lsmod | grep ashmem
-```
+## Required for the native backend (experimental)
+
+The in-tree container uses these kernel features. They are **not** used to run
+apps today; the native runtime has no ART.
+
+| Feature | Used by | Verify |
+|---------|---------|--------|
+| user namespaces (`CLONE_NEWUSER`) | `src/container.cpp` | `cat /proc/sys/kernel/unprivileged_userns_clone` (or kernel 5.12+ default) |
+| mount/pid/net/ipc/uts/cgroup namespaces | `src/container.cpp` | `ls /proc/self/ns/` |
+| seccomp-bpf | `src/container.cpp` | `grep Seccomp /proc/self/status` |
+| ashmem or `memfd_create` | `src/ashmem.cpp` | `ls /dev/ashmem` (memfd is the fallback) |
 
 ## Optional
 
 | Feature | Benefit |
 |---------|---------|
-| `libdrm` + `libgbm` | Direct buffer sharing with the host GPU (Wayland dmabuf) |
-| `libinput` / `evdev` | Keyboard, mouse, touchpad, touchscreen input |
-| PipeWire / ALSA | Audio output from Android apps |
-| `iptables`/`nftables` + `ip_forward` | NATed container networking |
+| `libdrm` + `libgbm` | Hardware buffer sharing between the Android container and the compositor |
+| PipeWire / ALSA | Audio from Android apps |
+| `nftables` / `iptables` | Outbound networking for the container (Waydroid sets this up) |
 
-## If something is missing
+## Verification script
 
-Run the included check script:
-
-```bash
-./scripts/alinux-check
-```
-
-On a stock Ubuntu 22.04/24.04 desktop install, namespaces, seccomp and cgroups
-are present by default; binder and ashmem are the only items that commonly need
-`sudo modprobe` or the userspace fallbacks.
+`./scripts/alinux-check` performs a broader prerequisite sweep (compilers,
+libraries, namespaces, binder, ashmem, seccomp, capabilities) and is useful when
+building from source on an unfamiliar host.

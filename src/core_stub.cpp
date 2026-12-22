@@ -6,7 +6,7 @@
 namespace alinux {
 
 void PrintVersion() {
-  std::cout << "alinuxd " << VersionString() << "\n";
+  std::cout << "alinux " << VersionString() << "\n";
 }
 
 bool HostEnvironmentSuitable() {

@@ -1,8 +1,39 @@
 # alinux — Android Application Compatibility for Linux
 
-**Status:** Architecture / Planning (Phase 0)  
-**Target:** Ubuntu 22.04 / 24.04 LTS (x86_64 and arm64 hosts)  
-**Goal:** Run unmodified Android APKs on desktop Linux with near-native performance, without a full machine emulator.
+**Status:** working APK toolchain + runtime back ends (Phase 2 of the roadmap
+below)  
+**Target:** Ubuntu 22.04 / 24.04 / newer (x86_64 and arm64 hosts)  
+**Goal:** Run unmodified Android APKs on desktop Linux with near-native
+performance, without a full machine emulator.
+
+---
+
+## 0. Implementation status (read this first)
+
+The design in the sections below describes a from-scratch Android user-space.
+That remains the long-term research goal; it is **not** what currently executes
+apps, and this document does not pretend otherwise.
+
+| Component | File(s) | State |
+|-----------|---------|-------|
+| Binary `AndroidManifest.xml` reader (UTF-8/UTF-16 pools, typed attributes) | `src/axml.cpp` | Implemented and unit tested |
+| ZIP/APK reader (ZIP64, raw deflate loop), extraction, v1/v2/v3 signature detection | `src/apk.cpp` | Implemented |
+| `MAIN`/`LAUNCHER` activity resolution, permissions, ABIs, component counts | `src/apk.cpp` | Implemented |
+| Install registry (`~/.local/share/alinux/packages.tsv`) | `src/registry.cpp` | Implemented |
+| Runtime back ends: Waydroid, Android SDK emulator, Anbox | `src/backends.cpp` | Implemented |
+| Provisioning and diagnosis (`setup`, `doctor`) | `src/backends.cpp`, `src/cli.cpp` | Implemented |
+| Container namespaces (`clone()` with user/mount/pid/net/ipc/uts/cgroup) | `src/container.cpp` | Implemented, not used for app execution |
+| Userspace Binder protocol emulation, ashmem/memfd shim | `src/binder.cpp`, `src/ashmem.cpp` | Implemented, not used for app execution |
+| ART / Zygote / system_server, SurfaceFlinger, HALs | — | **Not implemented** |
+
+Consequence, stated plainly: `alinux` runs APKs today by driving an existing
+Android user-space (Waydroid by default) that shares the host kernel. The
+native path has no Java runtime and therefore cannot start an application. Any
+claim to the contrary would be false.
+
+The rest of this file documents the intended native architecture; it is useful
+as a design reference for the native backend and for understanding what the
+Waydroid back end does internally on our behalf.
 
 ---
 

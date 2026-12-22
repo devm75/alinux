@@ -1,83 +1,216 @@
-# alinux — Run Android APKs on Linux
+# alinux — run Android APKs on Linux
 
-`alinux` is a userspace compatibility layer that lets you run unmodified Android
-APKs on Ubuntu Linux — no virtual machine, no CPU emulation, near-native speed.
+`alinux` is a Linux app that installs and opens Android APKs on an Ubuntu
+desktop. APKs are analysed by alinux itself, installed into a real Android
+userspace that shares your kernel, and started in a window on your Wayland
+session — no emulator, no CPU translation, no separate kernel.
 
-It works by running a complete Android user-space (ART runtime, Zygote, system
-services, your apps) inside a Linux container that shares the host kernel.
-Android-specific interfaces (Binder IPC, Ashmem, the native JNI bridge) are
-provided by `alinux` itself, while graphics and audio are bridged to the host
-desktop (Wayland, ALSA/PipeWire).
+```console
+$ alinux run facebook-lite.apk
+Lite (com.facebook.lite)
+  version 67.0.0.10.134, minSdk 9
+  backend Waydroid (Android container)
+installed com.facebook.lite into Waydroid
+started com.facebook.lite/com.facebook.lite.MainActivity
+```
 
-> **Status:** Phase 0 — architecture and repository skeleton. No working runtime
-> yet. See `ARCHITECTURE.md` for the full design and `docs/kernel-requirements.md`
-> for host kernel prerequisites.
+---
 
-## Why this exists
+## How it works
 
-| Approach | CPU | GPU | Startup | Kernel needed |
-|----------|-----|-----|---------|---------------|
-| QEMU emulator | emulated | emulated | slow | none |
-| Android-x86 VM | virtual | virtualized | slow | host + guest kernel |
-| **alinux container** | **native** | **host driver** | **fast** | **host kernel only** |
+alinux is deliberately split into two layers, because only one of them can
+actually execute Android code:
 
-## Prerequisites (host)
+| Layer | What it does | Status |
+|-------|--------------|--------|
+| **Front end** (`alinux`) | Parses APKs (binary `AndroidManifest.xml`, ZIP, signing block), keeps an install registry, selects and health-checks the runtime, provisions it, and drives install/launch/stop/uninstall | Working, unit tested |
+| **Runtime back end** | The Android userspace that really runs the app | Waydroid (recommended), Android SDK emulator, Anbox |
 
-Ubuntu 22.04 / 24.04:
+The runtime back end is an Android userland that talks to the host kernel
+directly: the same `/dev/binder` node, the same CPU, the same Wayland socket.
+That is what makes apps start instantly and render natively.
+
+> **Honest note about the in-tree container.** This repository also contains an
+> experimental `native` backend (`src/container.cpp`, `src/binder.cpp`,
+> `src/ashmem.cpp`, `src/runtime.cpp`): namespaces via `clone()`, a userspace
+> Binder protocol emulator, memfd/ashmem shims. It is *not* an app runtime — it
+> has no ART, no Zygote, no SurfaceFlinger. `alinux` reports it as experimental
+> and refuses to pretend otherwise. Writing an ART-compatible runtime from
+> scratch is a multi-year project; Waydroid and Anbox already did that work on
+> top of the same kernel interfaces.
+
+## Quick start
 
 ```bash
-sudo apt-get install -y build-essential cmake git ninja-build \  # ninja optional; CMake uses Make by default
-  libwayland-client0 libwayland-dev libegl1-mesa-dev libgbm-dev \
-  libdrm-dev libinput-dev libudev-dev libpipewire-0.3-dev \
-  libssl-dev zlib1g-dev libprotobuf-c-dev protobuf-c-compiler \
-  python3 python3-yaml
+# 1. build (needs a C++17 compiler, CMake and zlib)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+
+# 2. provision the Android runtime (asks for sudo once)
+./build/alinux setup            # show the plan
+./build/alinux setup --yes      # apply it
+
+# 3. install and open an app
+./build/alinux run ~/Downloads/app.apk
 ```
 
-Optional kernel modules (the check script will report whether they exist;
-userspace fallbacks are provided if they are missing):
+`./scripts/alinux-setup` does the same provisioning from a plain shell script.
 
-```
-binder_linux, binderfs, ashmem
+Everything after step 2 needs no root:
+
+```console
+$ alinux install app.apk     # install from a file
+$ alinux launch com.foo      # open an installed app
+$ alinux list                # what is installed
+$ alinux ui                  # the Android home screen
+$ alinux stop com.foo        # force-stop
+$ alinux uninstall com.foo   # remove
+$ alinux info app.apk        # inspect an APK without installing
+$ alinux doctor              # diagnose the host
 ```
 
-## Building (skeleton only)
+## What `alinux` reads out of an APK
+
+`alinux info` works with no Android tooling installed, because the parser is
+implemented here (`src/axml.cpp`, `src/apk.cpp`):
+
+```console
+$ alinux info /tmp/facebook_lite.apk
+Package
+  name              com.facebook.lite
+  label             Lite
+  version           67.0.0.10.134 (code 78943639)
+  size              1.2 MiB
+  sdk               min 9 / target 21
+  signature         signed (v1)
+Entry point
+  activity          com.facebook.lite.MainActivity
+Permissions (42)
+  android.permission.ACCESS_COARSE_LOCATION
+  ...
+Components
+  activities        22
+  services          10
+  receivers         15
+  providers         3
+```
+
+Implemented details:
+
+* ZIP central-directory reader with ZIP64 extra-field support, and inflate that
+  loops correctly over multi-block deflate streams.
+* AXML reader: UTF-8 and UTF-16 string pools, typed attribute values, resource
+  map chunk skipping, namespace-aware element and attribute names.
+* `MAIN`/`LAUNCHER` intent-filter detection to find the entry activity, so
+  `alinux launch` does not need `--activity`.
+* APK Signing Block parsing for scheme v2 (`0x7109871a`) and v3 (`0xf05368c0`),
+  plus v1 `META-INF/*.SF|.RSA`.
+* Cheap content fingerprint (size + FNV-1a over head/tail) stored in the
+  registry to detect a replaced APK.
+
+Known limitation: `@string/app_name` labels and icon resource ids are not
+resolved, because that requires decoding `resources.arsc`. Literal labels work;
+otherwise the last package segment is used.
+
+## Requirements
+
+* Ubuntu 22.04 / 24.04 / newer (or another distro that packages Waydroid).
+* A Wayland desktop session (GNOME, KDE Plasma Wayland, Sway, …).
+* `binder_linux` kernel module — shipped by Ubuntu in
+  `linux-modules-extra-$(uname -r)`; alinux loads it during `setup`.
+* `sudo` for the one-time setup. Nothing else needs root.
+
+`alinux doctor` prints exactly which of these is missing:
+
+```console
+$ alinux doctor
+  kernel        Linux 7.3.0-23-generic x86_64
+  session       wayland (WAYLAND_DISPLAY=wayland-0)
+  binder        not loaded (try: sudo modprobe binder_linux)
+  /dev/kvm      present
+  ...
+BACKEND     NAME                                      STATE
+waydroid    Waydroid                                  not installed
+  fix      sudo apt install waydroid && sudo waydroid init
+```
+
+## Install as a system command
 
 ```bash
-cd /path/to/alinux
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
+sudo cmake --install build      # installs alinux, alinuxd, alinux-install
 ```
 
-At this stage the build only compiles a daemon stub that prints the version
-and exits. Real container/runtime code lands in Phase 1.
+## Runtime selection
 
-## Project layout
+`alinux` probes every backend and uses the first ready one; force a specific one
+with `--backend`:
+
+| Backend | Detection | Install | Launch |
+|---------|-----------|---------|--------|
+| `waydroid` | `waydroid status` reports session and container running | `waydroid app install` | `am start -n pkg/activity`, falling back to `waydroid app launch` |
+| `emulator` | `adb devices` shows a booted device (or a started AVD) | `adb install -r -g` | `am start`, falling back to `monkey -c LAUNCHER` |
+| `anbox` | `anbox` on PATH and session-manager running | `anbox app install` | `anbox launch --package --component` |
+| `native` | rootfs with `system/bin/app_process` | — | not implemented (experimental) |
+
+The Android SDK is discovered through `ANDROID_SDK_ROOT`, `ANDROID_HOME`,
+`~/Android/Sdk`, `/usr/lib/android-sdk`, `/opt/android-sdk`, or by locating
+`adb` on `PATH`.
+
+## Repository layout
 
 ```
-ARCHITECTURE.md   # full technical design
-README.md         # this file
-CMakeLists.txt    # build
-include/alinux/   # public headers (core, binder, ashmem, graphics, …)
-src/              # daemon source (main.cpp, container.cpp, …)
-tools/            # alinux-install, alinux-launch, alinux-shell
-scripts/          # alinux-check, build-rootfs.sh, kernel-config.sh
-docs/             # kernel-requirements.md, security-model.md, porting-guide.md
-tests/            # unit tests
+include/alinux/       public headers (package, backends, registry, container, …)
+src/axml.h/.cpp       Android binary XML reader
+src/apk.cpp           ZIP + APK parsing, extraction, signatures
+src/proc.h/.cpp       child process execution (argv, no shell, with timeouts)
+src/backends.cpp      Waydroid / emulator / Anbox / native runtimes
+src/registry.cpp      installed-app index (~/.local/share/alinux/packages.tsv)
+src/cli.cpp           the `alinux` command
+src/container.cpp     experimental container (namespaces, mounts)
+src/binder.cpp        experimental userspace Binder IPC emulation
+src/ashmem.cpp        ashmem/memfd shim
+src/runtime.cpp       experimental ART/Zygote hooks (not functional)
+tools/alinux-install  compatibility wrapper (== alinux install)
+tests/                unit tests (synthetic AXML + registry + real APK)
+scripts/alinux-setup  shell provisioning script
+scripts/alinux-check  host prerequisite check
+docs/                 kernel requirements and porting notes
 ```
 
-## Roadmap (summary)
+## Tests
 
-| Phase | Goal |
-|-------|------|
-| 0 | Architecture + repo skeleton (now) |
-| 1 | Namespaces, headless Zygote/ART, Java-only APK install + launch |
-| 2 | Wayland windows, software rendering, keyboard/mouse input |
-| 3 | GPU dmabuf/gralloc, ALSA/PipeWire audio |
-| 4 | Cross-ABI native bridge, sensors, camera stubs |
-| 5 | OAT tuning, multi-window, .deb/Flatpak packaging |
+```bash
+cmake --build build -j"$(nproc)"
+./build/tests/alinux_tests                       # synthetic AXML + registry
+./build/tests/alinux_tests /path/to/app.apk      # also parse a real APK
+ctest --test-dir build --output-on-failure
+```
+
+The manifest test builds a binary `AndroidManifest.xml` byte-for-byte in memory
+(string pool, element and attribute chunks), so the parser is verified without
+shipping any APK in the repository.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| `no Android runtime is available` | `alinux setup --yes`, then `alinux session start` |
+| `Waydroid did not become ready` | `sudo systemctl start waydroid-container`, then `alinux session start` |
+| `binder not loaded` in doctor | `sudo modprobe binder_linux` (module from `linux-modules-extra`) |
+| App installs but shows a black window | check `~/.local/share/alinux/logs/` and that you are on a Wayland session |
+| APK with `arm64-v8a` only, on x86_64 | no ARM translation is implemented; use an ARM host or an x86 APK |
+| Play Store wanted | `sudo waydroid init -s GAPPS` re-initialises with Google apps; Google device registration is required for the Play Store itself |
+
+## Roadmap
+
+1. `resources.arsc` decoding, so labels and icons resolve exactly.
+2. Split-APK and APK-bundle (`.apks`, `.xapk`) installs.
+3. Desktop entries per installed app (one launcher per package).
+4. ARM64 native-library translation for x86 hosts.
+5. Continue the native runtime research: Zygote over the binder transport.
 
 ## License
 
-MIT or Apache-2.0 (to be chosen before first release). Google Mobile Services
-(GMS / Play Store) are **not** included and are proprietary — do not redistribute
-them with this project.
+MIT or Apache-2.0 (to be chosen before the first release). Google Mobile
+Services (GMS / Play Store) are proprietary and are **not** distributed with
+this project — the default Waydroid image is Android without GMS.

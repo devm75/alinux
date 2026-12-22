@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+#
+# alinux-setup - provision a real Android runtime for alinux.
+#
+# Installs Waydroid (an Android container that shares your kernel), loads the
+# binder module, downloads the Android system image and starts the session.
+# Equivalent to: alinux setup --yes
+#
+# Run as your normal user; the script calls sudo where it is needed.
+
+set -uo pipefail
+
+RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; BOLD=$'\e[1m'; RESET=$'\e[0m'
+ok()   { printf '%s[ok]%s   %s\n'   "$GREEN"  "$RESET" "$1"; }
+warn() { printf '%s[warn]%s %s\n'   "$YELLOW" "$RESET" "$1"; }
+fail() { printf '%s[fail]%s %s\n'   "$RED"    "$RESET" "$1"; }
+step() { printf '\n%s==> %s%s\n'    "$BOLD"   "$1"     "$RESET"; }
+
+if [ "$(id -u)" -eq 0 ]; then
+  fail "run this as your normal user, not as root (sudo is used internally)"
+  exit 1
+fi
+
+step "Checking the host"
+
+if [ "$(uname -s)" != "Linux" ]; then
+  fail "Linux is required"
+  exit 1
+fi
+
+if ! command -v apt-get >/dev/null 2>&1; then
+  fail "this script targets Debian/Ubuntu hosts with apt"
+  exit 1
+fi
+
+arch=$(uname -m)
+case "$arch" in
+  x86_64|aarch64) ok "architecture $arch" ;;
+  *) warn "architecture $arch is not one Waydroid officially supports" ;;
+esac
+
+if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  ok "Wayland session detected"
+else
+  warn "no Wayland session detected; Waydroid needs one (GNOME/KDE Wayland)"
+fi
+
+step "Loading the binder kernel module"
+if grep -qw binder /proc/filesystems 2>/dev/null || [ -e /dev/binder ]; then
+  ok "binder already available"
+else
+  if modinfo binder_linux >/dev/null 2>&1; then
+    sudo modprobe binder_linux && ok "binder_linux loaded" || warn "modprobe failed"
+    echo binder_linux | sudo tee /etc/modules-load.d/waydroid.conf >/dev/null 2>&1 \
+      && ok "binder_linux will load at boot"
+  else
+    warn "binder_linux module not found for kernel $(uname -r)"
+    warn "Ubuntu ships it in linux-modules-extra-$(uname -r)"
+  fi
+fi
+
+step "Installing Waydroid"
+if command -v waydroid >/dev/null 2>&1; then
+  ok "waydroid already installed ($(waydroid --version 2>/dev/null | head -1))"
+else
+  sudo apt-get update -qq || warn "apt-get update reported a problem"
+  if sudo apt-get install -y waydroid; then
+    ok "waydroid installed"
+  else
+    fail "could not install the waydroid package"
+    echo "  Debian/Ubuntu: sudo apt install waydroid"
+    echo "  other distros: see https://docs.waydro.id"
+    exit 1
+  fi
+fi
+
+step "Downloading the Android system image"
+if [ -f /var/lib/waydroid/images/system.img ]; then
+  ok "system image already present"
+else
+  echo "  this downloads roughly 700 MiB; use 'sudo waydroid init -s GAPPS'"
+  echo "  manually if you want the Play Store variant"
+  if sudo waydroid init; then
+    ok "system image installed"
+  else
+    fail "waydroid init failed"
+    exit 1
+  fi
+fi
+
+step "Enabling the container service"
+if sudo systemctl enable --now waydroid-container; then
+  ok "waydroid-container service running"
+else
+  warn "could not enable waydroid-container (continuing)"
+fi
+
+step "Starting the session"
+if waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then
+  ok "session already running"
+else
+  nohup waydroid session start >"${HOME}/.local/share/alinux-session.log" 2>&1 &
+  for _ in $(seq 1 40); do
+    if waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then break; fi
+    sleep 1
+  done
+  if waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then
+    ok "session started"
+  else
+    warn "session did not start; try logging out and back in, then:"
+    echo "       waydroid session start"
+  fi
+fi
+
+step "Result"
+waydroid status 2>/dev/null || warn "waydroid status unavailable"
+echo
+ok "Done. Install an app with:"
+echo "       alinux install /path/to/app.apk"
+echo "       alinux run /path/to/app.apk      # install and open it"
+echo "       alinux ui                        # Android home screen"
